@@ -1,0 +1,445 @@
+# Scanner feature implementation
+
+The Scanner feature records attendance for instructor-led training. A trainer opens a session and displays a rotating QR code. A learner identifies themselves, scans that QR with a browser camera or submits its token manually, and receives attendance credit after the backend validates the request.
+
+This guide explains the implemented React and Spring Boot flow, the code responsible for each step, the API contract, database behavior, manual startup, and testing.
+
+## Architecture and responsibilities
+
+| Layer | Implementation | Responsibility |
+| --- | --- | --- |
+| Trainer frontend | React and TypeScript | PIN verification, session controls, QR display, countdown, fullscreen projection, live attendance |
+| Learner frontend | React and TypeScript with html5-qrcode 2.3.8 | Demo identity, local camera decoding, token submission, confirmation, learning history |
+| API | Spring Boot 3.5.16 on Java 21 | Validation, trainer authorization, ownership, attendance transactions, history |
+| QR service | HMAC-SHA256 and ZXing 3.5.3 | Signed tokens, 30-second expiry, PNG QR generation |
+| Persistence | PostgreSQL, Spring Data JPA and Flyway | Learners, training sessions, attendance and uniqueness constraints |
+
+The QR contains an attendance token, not a page URL. The learner opens the application's check-in page first and then scans the QR there. This avoids depending on a phone's general camera app to submit attendance.
+
+Camera frames are decoded in the learner's browser. The attendance API receives a token and learner details; it does not receive the video stream.
+
+### End to end sequence
+
+```mermaid
+sequenceDiagram
+    actor T as Trainer
+    participant TF as Trainer frontend
+    participant API as Spring Boot API
+    participant DB as PostgreSQL
+    participant LF as Learner frontend
+    actor L as Learner
+
+    T->>TF: Enter trainer PIN
+    TF->>API: POST /api/trainer/verify
+    API-->>TF: Session cookie and CSRF token
+    T->>TF: Start a training session
+    TF->>API: POST /api/sessions with CSRF token
+    API->>DB: Save ACTIVE session
+    API-->>TF: Session details
+    TF->>API: GET /api/sessions/{id}/qr
+    API-->>TF: Signed token and QR PNG
+    TF-->>L: Display QR
+
+    L->>LF: Enter employee ID and name
+    LF->>API: POST /api/learners
+    API->>DB: Insert learner if absent
+    API-->>LF: Canonical learner identity
+
+    L->>LF: Scan QR or paste token
+    LF->>LF: Decode locally and stop camera
+    LF->>API: POST /api/attendance/scan
+    API->>API: Verify token signature and expiry
+    API->>DB: Lock session row
+    API->>API: Recheck expiry, active state and learner
+    API->>DB: Check duplicate and insert attendance
+    API-->>LF: Confirmation and credited duration
+    LF->>API: GET /api/learners/{employeeId}/history
+    API-->>LF: Updated records and totals
+    TF->>API: GET /api/sessions/{id}/attendance
+    API-->>TF: Updated trainer attendance
+```
+
+## Code map
+
+Paths below are relative to the repository root.
+
+| File | Main role |
+| --- | --- |
+| [ScannerPanel.tsx](../frontend/src/features/learner/ScannerPanel.tsx) | Camera initialization, decoding callback, cleanup and manual-token form |
+| [LearnerContext.tsx](../frontend/src/features/learner/LearnerContext.tsx) | Learner identity, submission lock, attendance request, confirmation and history |
+| [LearnerDashboard.tsx](../frontend/src/features/learner/LearnerDashboard.tsx) | Identity form, scanner card, summary, confirmation and history table |
+| [TrainerContext.tsx](../frontend/src/features/trainer/TrainerContext.tsx) | Verification, active-session recovery, QR refresh and attendance polling |
+| [TrainerDashboard.tsx](../frontend/src/features/trainer/TrainerDashboard.tsx) | Session form, QR panel, token copy, fullscreen dialog and attendance table |
+| [TrainerAccess.tsx](../frontend/src/features/auth/TrainerAccess.tsx) | Trainer PIN form and access state |
+| [api.ts](../frontend/src/services/api.ts) | JSON requests, cookies, CSRF header and error conversion |
+| [AttendanceController.java](../backend/src/main/java/com/learnf/attendance/controller/AttendanceController.java) | REST endpoints and browser session ownership |
+| [QrTokenService.java](../backend/src/main/java/com/learnf/attendance/util/QrTokenService.java) | Token signing, verification and QR PNG generation |
+| [AttendanceService.java](../backend/src/main/java/com/learnf/attendance/service/AttendanceService.java) | Transactional session, learner, attendance and history logic |
+| [TrainerAccess.java](../backend/src/main/java/com/learnf/attendance/config/TrainerAccess.java) | PIN verification, HTTP session, ownership and CSRF validation |
+| [WebConfig.java](../backend/src/main/java/com/learnf/attendance/config/WebConfig.java) | API interceptors, origin validation and response headers |
+| [Models.java](../backend/src/main/java/com/learnf/attendance/dto/Models.java) | Validated API request and response records |
+| [V1__attendance_schema.sql](../backend/src/main/resources/db/migration/V1__attendance_schema.sql) | Tables, constraints and indexes |
+
+[TrainerLayout.tsx](../frontend/src/layouts/TrainerLayout.tsx) and [LearnerLayout.tsx](../frontend/src/layouts/LearnerLayout.tsx) place the feature providers above their nested routes. State therefore survives navigation between pages within the same portal. Switching portals unmounts the provider; learner storage and server-side trainer session recovery support returning later.
+
+## Trainer session creation
+
+1. The frontend requests `GET /api/trainer/verify` on initial load.
+2. If verification is required, the trainer enters the configured PIN.
+3. Successful `POST /api/trainer/verify` establishes an HTTP session, rotates the session ID, and returns a CSRF token.
+4. The trainer submits their name, session name and duration.
+5. `POST /api/sessions` requires both the verified session cookie and `X-CSRF-Token`.
+6. The backend creates a UUID session with status `ACTIVE` and server-generated timestamps. It remembers the owning browser's session IDs.
+
+One browser may have only one active session at a time. Another verified trainer browser cannot control that session solely by knowing its UUID.
+
+Request limits are 120 characters for trainer name, 180 for session name, and 1–1440 minutes for duration. Names must not be blank.
+
+## QR token generation
+
+The trainer frontend calls `GET /api/sessions/{id}/qr`. The backend checks browser ownership and that the session is active before issuing a token.
+
+### Token structure
+
+```text
+v1.<session-uuid>.<expiry-epoch-milliseconds>.<nonce>.<signature>
+```
+
+| Part | Meaning |
+| --- | --- |
+| `v1` | Token format version |
+| Session UUID | Training session to which attendance will be credited |
+| Expiry | Server timestamp 30 seconds after token issuance |
+| Nonce | 12 cryptographically random bytes, encoded as 16 URL-safe Base64 characters |
+| Signature | HMAC-SHA256 of the first four dot-separated parts, encoded as 43 URL-safe Base64 characters |
+
+The signing key comes from `app.qr-secret`. It must contain at least 32 UTF-8 bytes and remains on the backend. The signature detects modification; it does not encrypt the token. The token contains no learner identity, password or signing key.
+
+ZXing encodes the complete token as a 480 × 480 PNG, with error correction level M and a margin of four modules. The API returns the PNG as a `data:image/png;base64,...` string alongside the raw token, expiry, server time and validity period.
+
+### Rotation and expiry display
+
+`TrainerContext` runs a 250-millisecond UI timer. It requests another QR when the displayed token reaches its deadline and prevents overlapping QR fetches.
+
+The deadline is calculated as:
+
+```text
+client request start + (server expiry - server issuance time)
+```
+
+This conservatively includes request transit time and avoids trusting the browser's absolute clock for the validity window. The backend clock still decides whether a submitted token is valid.
+
+A token that expires in transit is discarded and retried after about one second. A failed QR request is retried after about five seconds. The UI hides expired or closing-session QR content.
+
+Manual refresh issues another token. It does not revoke an earlier token that is still within its own 30-second validity. The same valid QR may be used by multiple distinct learners; duplicate protection applies to each learner and session.
+
+## Learner identity
+
+The learner supplies an employee ID and name through `POST /api/learners` before scanning.
+
+The backend removes whitespace, uppercases the employee ID, and allows 1–64 letters, numbers, dots, hyphens or underscores. For example, ` demo 001 ` becomes `DEMO001`.
+
+`LearnerRepository.insertIfAbsent()` inserts a learner only when the normalized ID does not exist. Reusing an existing ID returns its stored identity; entering a different name does not rename that learner. Attendance uses the stored identity.
+
+The frontend stores the returned identity under `learnf.demo.identity.v1` in localStorage when available. On a later visit, it sends the saved identity to the backend again and refreshes history. Clearing or blocking storage requires entering details again, but does not delete database attendance.
+
+This is self-asserted demo identity, not employee authentication. Knowing another employee ID is not proof that the user owns it.
+
+## Browser camera scanner
+
+`ScannerPanel.startCamera()` proceeds only when a learner identity exists, no submission is busy, and the camera is stopped.
+
+It first checks `window.isSecureContext` and `navigator.mediaDevices.getUserMedia`. It then dynamically imports the bundled `html5-qrcode` package and creates a reader bound to a unique DOM element.
+
+The camera configuration is:
+
+| Setting | Value |
+| --- | --- |
+| Camera preference | `facingMode: environment`, preferring the rear camera |
+| Decode rate | `fps: 10` |
+| Scan box | A square sized to 78% of the minimum of available width, height and 300 pixels |
+| Aspect ratio | `1` |
+
+The component tracks `stopped → starting → running → stopping → stopped`. A successful decode sets a guard so subsequent frames cannot submit the same result concurrently. It stops the camera, clears the reader, and passes the decoded text to `LearnerContext.submitToken()`.
+
+The context has a separate mutation guard and disables scan/token controls during submission. These frontend guards prevent overlapping requests; backend validation remains authoritative.
+
+Camera cleanup is requested when the learner stops it, a QR is decoded, the page is hidden, the browser leaves the page, or the scanner unmounts during navigation. If camera startup finishes after cancellation or unmounting, the acquired stream is stopped. Changing identity is disabled while camera activity is in progress.
+
+Decode attempts that find no usable QR are ignored so scanning can continue. Permission denial, missing cameras and other startup failures show an error and open the manual-token option. If a decoded token is rejected by the API, the learner can retry with a fresh token or start the camera again.
+
+For a phone, HTTPS and browser camera permission are required. A plain HTTP LAN address normally cannot use the camera. `localhost` on a phone refers to the phone, not the trainer's laptop.
+
+## Manual token fallback
+
+The trainer can copy the current raw attendance token from the QR panel. The learner opens the manual-entry form and pastes it.
+
+The fallback calls the same `submitToken()` function and `POST /api/attendance/scan` endpoint as camera decoding. It receives the same signature, expiry, active-session and duplicate checks.
+
+The token must still be current. Manual entry does not extend expiry or bypass attendance validation. The backend token limit is 1024 characters, even though the textarea permits a longer pasted value.
+
+## Backend validation and attendance transaction
+
+`AttendanceService.scan()` runs in a database transaction:
+
+1. Verify token structure, signature and expiry.
+2. Obtain a pessimistic write lock on the referenced training-session row.
+3. Verify the token again, because it may have expired while waiting for that lock.
+4. Confirm that the session remains `ACTIVE`.
+5. Normalize the employee ID and retrieve the existing learner.
+6. Check whether attendance already exists for that session and learner.
+7. Insert a `PRESENT` attendance row with a server timestamp and credited duration.
+8. Flush the insert and return confirmation details. The transaction commits before successful service completion reaches the controller response.
+
+Token verification requires the expected version, five dot-separated parts, valid nonce/signature shapes, a canonical UUID and a matching HMAC. Signature comparison uses `MessageDigest.isEqual()`. Expiry is strict: a token is rejected at the exact expiry instant, not only after it.
+
+The scan request includes `learnerName`, but the stored learner record supplies the authoritative name in the attendance response.
+
+### Duplicate protection and session closure
+
+The frontend mutation guard, backend existence check and database unique constraint serve different purposes. The final persistence safeguard is:
+
+```sql
+UNIQUE (session_id, learner_id)
+```
+
+A duplicate scan returns HTTP 409 with `ALREADY_RECORDED`. It does not award additional minutes.
+
+Session closure and scanning lock the same session row. If attendance completes first while the session is active, it is recorded. If closure completes first, the scan is rejected. A trainer ending a session changes its status to `COMPLETED`, stores `ended_at`, and removes the active-session pointer from that browser's HTTP session.
+
+Duration does not automatically close a session. The trainer must explicitly end it.
+
+## Database model and learning credit
+
+| Table | Key data and constraints |
+| --- | --- |
+| `learners` | Identity primary key; unique normalized employee ID; name; creation timestamp |
+| `training_sessions` | UUID primary key; trainer/session names; duration; ACTIVE or COMPLETED; start/end/creation timestamps |
+| `attendance` | Identity primary key; session and learner foreign keys; PRESENT status; marked timestamp; credited minutes; unique session/learner pair |
+
+Each learner can have many attendance records. Each session can have many attendance records. There is no separate learning-credit or learning-history table: history and totals are derived from attendance joined to its sessions.
+
+Credit rules are:
+
+```text
+credited minutes for one attendance = configured session duration
+total credited hours = sum of credited minutes / 60
+```
+
+A 90-minute session awards 1.5 hours immediately on successful check-in. This measures attendance-based credit, not time actually spent in training.
+
+History is ordered by the attendance timestamp, newest first. Its training date comes from the session's start time. Backend hours are calculated with up to four decimal places; frontend number formatting displays up to two.
+
+Flyway creates the schema. Hibernate's `ddl-auto=validate` checks it rather than recreating it. Attendance history persists across application restarts.
+
+## Confirmation and live updates
+
+After a successful scan, `LearnerContext` stores the confirmation and requests learner history. The UI shows the session name, learner, timestamp and credited hours. Manual entry is cleared and collapsed after success.
+
+History is also refreshed after a failed submission, allowing already-recorded attendance to remain visible. Request/generation counters prevent an old history response from overwriting a newer identity's state.
+
+The trainer frontend fetches attendance and schedules another poll four seconds after a request finishes while the session remains active. It updates the table, present count, credited-hours total and last-updated timestamp. A failed request marks the connection as interrupted and later polls retry. This uses HTTP polling, not WebSockets.
+
+## API contract
+
+All paths are under `/api`. JSON request bodies require `Content-Type: application/json`.
+
+| Method and path | Request | Success result | Access |
+| --- | --- | --- | --- |
+| GET /trainer/verify | None | Verification state and CSRF token when verified | Current browser |
+| POST /trainer/verify | `pin` | Verification state and CSRF token | Shared trainer PIN |
+| POST /sessions | `trainerName, sessionName, durationMinutes` | 201 and session details | Verified trainer and CSRF |
+| GET /sessions/active | None | Active session or null | Verified trainer |
+| GET /sessions/{id}/qr | None | Token, PNG data URL and timing fields | Owning trainer |
+| GET /sessions/{id}/attendance | None | Session and attendance records | Owning trainer |
+| POST /sessions/{id}/end | None | Completed session details | Owning trainer and CSRF |
+| POST /learners | `employeeId, learnerName` | Canonical learner identity | Public demo endpoint |
+| POST /attendance/scan | `token, employeeId, learnerName` | 201 and attendance confirmation | Public demo endpoint |
+| GET /learners/{employeeId}/history | None | Records and total sessions/minutes/hours | Public demo endpoint |
+| GET /health | None | Database readiness | Public |
+
+### Attendance request and response
+
+```http
+POST /api/attendance/scan
+Content-Type: application/json
+```
+
+```json
+{
+  "token": "<current signed token decoded from the QR>",
+  "employeeId": "DEMO001",
+  "learnerName": "Jamie Demo"
+}
+```
+
+Example successful response shape:
+
+```json
+{
+  "success": true,
+  "data": {
+    "sessionId": "<session UUID>",
+    "sessionName": "Introduction to Spring Boot",
+    "trainerName": "Alex Demo",
+    "learnerName": "Jamie Demo",
+    "employeeId": "DEMO001",
+    "markedAt": "<server ISO timestamp>",
+    "attendanceStatus": "PRESENT",
+    "creditedMinutes": 60,
+    "creditedHours": 1
+  }
+}
+```
+
+Errors use:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "QR_EXPIRED",
+    "message": "This QR code has expired. Scan the trainer’s latest QR code."
+  }
+}
+```
+
+### Error handling
+
+| HTTP status | Important codes | Meaning or recovery |
+| --- | --- | --- |
+| 400 | INVALID_QR | Token is malformed or its signature is invalid |
+| 400 | INVALID_EMPLOYEE_ID, VALIDATION_ERROR, INVALID_REQUEST | Correct request fields or employee ID |
+| 401 | INVALID_PIN, TRAINER_AUTH_REQUIRED | Re-enter the trainer PIN |
+| 403 | CSRF_INVALID, SESSION_ACCESS_DENIED, CROSS_ORIGIN_DENIED | Refresh trainer access, use the owning browser, or submit through the application origin |
+| 404 | LEARNER_NOT_FOUND, SESSION_NOT_FOUND | Identify the learner first or check the session |
+| 409 | ALREADY_RECORDED | Attendance already exists; no extra credit is awarded |
+| 409 | ACTIVE_SESSION_EXISTS | End the browser's active session before creating another |
+| 409 | RECORD_CONFLICT | A database uniqueness or integrity conflict occurred |
+| 410 | QR_EXPIRED | Scan the latest QR |
+| 410 | SESSION_ENDED | Join an active session |
+| 503 | SERVER_BUSY | Retry after a lock or query timeout |
+| 503 | DATABASE_UNAVAILABLE | Database health check failed |
+| 500 | SERVER_ERROR | An unexpected backend failure occurred |
+
+The shared frontend API client converts network and unsuccessful API responses into errors that the feature pages display. It always uses relative `/api` paths, same-origin credentials and no-store caching.
+
+## Trainer access and origin protection
+
+Trainer session management uses an HTTP session cookie, not a JWT. The server remembers verification, the CSRF token, active session ID and owned session IDs. Trainer POST operations send the returned token in `X-CSRF-Token`.
+
+The cookie is HTTP-only, SameSite Strict, and has an eight-hour configured session timeout. Secure-cookie behavior is configurable and should be enabled for HTTPS deployment.
+
+`WebConfig` checks unsafe API requests for cross-site signals and validates supplied Origin headers against the request origin. The Vite proxy preserves the frontend Host header with `changeOrigin: false`; the app does not enable broad CORS access.
+
+HTTP-session ownership is in memory. Clearing cookies, session expiry or backend restart can lose control of a still-active database session. Persisted attendance remains. The current design is intended for one backend instance unless session storage and ownership are redesigned.
+
+## Routes and LMS frontend integration
+
+| Route | Scanner-related content |
+| --- | --- |
+| /trainer | Overview, access form, session controls, QR and live attendance |
+| /trainer/sessions | Session creation/closure and QR tools |
+| /trainer/attendance | Attendance table and totals |
+| /learner | Identity, scanner, confirmation and history |
+| /learner/check-in | Identity and camera/token check-in |
+| /learner/my-learning | Learning totals and history |
+| /trainer/help and /learner/help | Usage guide |
+
+The feature uses the LMS-main shared Card, Input, Button, Badge, Table, Modal, Navbar and Sidebar components. Styling comes from the shared theme and layout files plus `frontend/src/app/attendance.css`.
+
+Vite builds the frontend into `frontend/dist`. Maven copies that output into the backend's static resources for a packaged application. `PageController` forwards trainer and learner routes to `index.html`, allowing browser refresh on nested routes.
+
+## Configuration and manual startup
+
+The only backend runtime configuration file is:
+
+```text
+backend/src/main/resources/application.properties
+```
+
+Important properties are `server.port`, `spring.datasource.url`, `spring.datasource.username`, `spring.datasource.password`, `app.qr-secret`, `app.trainer-pin`, and the session-cookie settings. No additional local profile file or custom config import is required.
+
+| Component | Configuration |
+| --- | --- |
+| Frontend development server | Port 5173 |
+| Backend API | Port 8081 |
+| Frontend API proxy | http://127.0.0.1:8081 |
+| Database name | lms_attendance |
+| Database port | Defined by spring.datasource.url; the current file uses 5432 |
+
+The earlier requested database port was 5442. The current source configuration points to 5432. Use the port on which your PostgreSQL instance actually listens; change the JDBC URL to 5442 if that is your server's port. This database-port setting is independent of the frontend and backend HTTP ports.
+
+Start PostgreSQL first and ensure the database exists. Flyway creates application tables inside that database; it does not create the PostgreSQL server or database itself.
+
+From the project root, use separate terminals:
+
+```powershell
+# Terminal 1
+cd backend
+mvn spring-boot:run
+```
+
+```powershell
+# Terminal 2 — install once, then start Vite
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://127.0.0.1:5173/trainer and http://127.0.0.1:5173/learner/check-in. Check backend readiness at http://127.0.0.1:8081/api/health.
+
+The frontend and backend are started manually. A backend configuration edit requires restarting the backend. Stop the running backend with Ctrl+C before cleaning its build folder on Windows.
+
+## Testing and troubleshooting
+
+### Automated coverage
+
+[QrTokenServiceTest.java](../backend/src/test/java/com/learnf/attendance/util/QrTokenServiceTest.java) contains five unit tests covering signed-token and actual QR PNG round-trip decoding, exact expiry, tampering/wrong keys/malformed tokens, secret length and employee-ID normalization.
+
+[AttendanceFlowIT.java](../backend/src/test/java/com/learnf/attendance/AttendanceFlowIT.java) contains six integration tests covering the full API flow and persistence, authorization/origin/input checks, concurrent duplicate scans, distinct learners sharing a valid token, scan-versus-closure ordering, and frontend deep links.
+
+```powershell
+# From backend: unit tests
+mvn test
+
+# From backend: unit and eligible integration tests
+mvn verify
+
+# From frontend: TypeScript validation and production build
+npm run build
+```
+
+Integration tests require `TEST_DB_URL` and optionally `TEST_DB_USERNAME` and `TEST_DB_PASSWORD`. Use a dedicated disposable database: the suite truncates its application tables. If the test URL is absent, integration tests are skipped.
+
+### Manual acceptance checks
+
+1. Unlock the trainer portal and create a 60-minute session.
+2. Confirm a QR appears, counts down, and rotates; try manual refresh and fullscreen.
+3. Identify a fictional learner and scan the QR, or paste the current copied token.
+4. Confirm one attendance record and one credited hour.
+5. Confirm the trainer table updates after its next poll.
+6. Repeat attendance for the same learner/session and confirm no extra credit.
+7. Try a new fictional learner against the same still-valid token.
+8. Try a saved expired token and a modified token; both must be rejected.
+9. End the session and verify new scans are rejected.
+10. Reload learner history and confirm stored credit remains.
+11. On a physical phone over HTTPS, test camera permission, rear-camera scanning, stopping and navigation away.
+
+| Symptom | Check |
+| --- | --- |
+| Database connection fails | JDBC host/port, database existence, credentials and PostgreSQL service |
+| Port already in use | Existing process on 8081 or 5173; do not start a duplicate service |
+| Frontend API requests fail | Backend health and Vite proxy target; open the app through its frontend origin |
+| Camera does not open | HTTPS/localhost, permission, browser support and camera availability |
+| QR expires during entry | Copy or scan the latest token; validity is only 30 seconds |
+| Attendance already recorded | Open My learning; duplicate prevention is working |
+| Trainer session cannot be recovered | HTTP-session expiry, cookies or a backend restart |
+| Maven cannot delete target | Stop the running backend; check the generated folder's read-only attribute |
+
+## Current boundaries
+
+The implementation does not provide enterprise learner authentication, anti-impersonation, physical-presence verification, continued-participation tracking, automatic timed session closure, attendance correction, or durable trainer ownership.
+
+A valid QR can be shared in real time. Rotation limits stale-token reuse but cannot prove who is physically in the room. The complete configured duration is credited immediately, and history is retrievable using the demo employee ID. These properties define the current proof-of-concept scope.
+

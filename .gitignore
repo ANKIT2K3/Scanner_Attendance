@@ -1,0 +1,25 @@
+# Local environment files and private key material.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+application-local.properties
+application-secret*.properties
+
+# Build output, local tooling, databases, and captures.
+target/
+.local/
+artifacts/
+*.log
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+.codex/
+.agents/
+.aws/
+node_modules/
+dist/

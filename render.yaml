@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: learnf-attendance-poc
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    numInstances: 1
+    envVars:
+      - key: SPRING_DATASOURCE_URL
+        sync: false
+      - key: SPRING_DATASOURCE_USERNAME
+        sync: false
+      - key: SPRING_DATASOURCE_PASSWORD
+        sync: false
+      - key: APP_QR_SECRET
+        generateValue: true
+      - key: APP_TRAINER_PIN
+        sync: false
+      - key: SERVER_PORT
+        value: "10000"
+      - key: SERVER_ADDRESS
+        value: "0.0.0.0"
+      - key: SERVER_SERVLET_SESSION_COOKIE_SECURE
+        value: "true"
